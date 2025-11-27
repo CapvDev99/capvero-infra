@@ -1,0 +1,6 @@
+# GCP Project Configuration
+project_id = "your-gcp-project-id"
+region     = "europe-west6"
+
+# Security
+secret_key = "your-secret-key-change-in-production"
