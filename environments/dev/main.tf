@@ -14,102 +14,115 @@ provider "google" {
   region  = var.region
 }
 
+# Enable required APIs
+resource "google_project_service" "required_apis" {
+  for_each = toset([
+    "run.googleapis.com",
+    "sqladmin.googleapis.com",
+    "artifactregistry.googleapis.com",
+    "cloudbuild.googleapis.com",
+    "storage.googleapis.com",
+  ])
+
+  project = var.project_id
+  service = each.value
+
+  disable_on_destroy = false
+}
+
+# Artifact Registry for Docker images
+resource "google_artifact_registry_repository" "capvero" {
+  location      = var.region
+  repository_id = "capvero"
+  description   = "Docker repository for Capvero application"
+  format        = "DOCKER"
+
+  depends_on = [google_project_service.required_apis]
+}
+
 # Cloud SQL Instance
-module "database" {
-  source = "../../modules/cloud_sql"
+resource "google_sql_database_instance" "capvero_db" {
+  name             = "capvero-db-dev"
+  database_version = "POSTGRES_15"
+  region           = var.region
 
-  project_id         = var.project_id
-  region             = var.region
-  instance_name      = "capvero-db-dev"
-  database_version   = "POSTGRES_15"
-  tier               = "db-f1-micro"
-  disk_size          = 10
-  availability_type  = "ZONAL"
-  backup_enabled     = false
-  database_name      = "capvero"
-}
+  settings {
+    tier              = var.database_tier
+    disk_size         = 10
+    availability_type = "ZONAL"
+    disk_type         = "PD_SSD"
 
-# Backend Cloud Run Service
-module "backend" {
-  source = "../../modules/cloud_run"
+    backup_configuration {
+      enabled = false
+    }
 
-  project_id  = var.project_id
-  region      = var.region
-  service_name = "capvero-backend-dev"
-  image       = "${var.region}-docker.pkg.dev/${var.project_id}/capvero/capvero-backend:latest"
-  
-  environment_variables = {
-    ENVIRONMENT  = "development"
-    DATABASE_URL = module.database.database_url
-    SECRET_KEY   = var.secret_key
+    ip_configuration {
+      ipv4_enabled    = true
+      private_network = null
+      
+      authorized_networks {
+        name  = "allow-all"
+        value = "0.0.0.0/0"
+      }
+    }
   }
 
-  min_instances = 0
-  max_instances = 3
-  memory        = "512Mi"
-  cpu           = "1"
-  timeout       = 300
+  deletion_protection = false
 
-  allow_unauthenticated = true
+  depends_on = [google_project_service.required_apis]
 }
 
-# Frontend Cloud Run Service
-module "frontend" {
-  source = "../../modules/cloud_run"
+# Database
+resource "google_sql_database" "capvero" {
+  name     = var.database_name
+  instance = google_sql_database_instance.capvero_db.name
+}
 
-  project_id   = var.project_id
-  region       = var.region
-  service_name = "capvero-frontend-dev"
-  image        = "${var.region}-docker.pkg.dev/${var.project_id}/capvero/capvero-frontend:latest"
-  
-  environment_variables = {
-    NEXT_PUBLIC_API_URL = module.backend.service_url
-    NEXT_PUBLIC_APP_URL = "https://app-dev.capvero.io"
-  }
-
-  min_instances = 0
-  max_instances = 3
-  memory        = "512Mi"
-  cpu           = "1"
-  timeout       = 60
-
-  allow_unauthenticated = true
+# Database User
+resource "google_sql_user" "capvero" {
+  name     = var.database_user
+  instance = google_sql_database_instance.capvero_db.name
+  password = var.database_password
 }
 
 # Storage Bucket for Exports
-module "exports_storage" {
-  source = "../../modules/storage"
-
-  project_id    = var.project_id
+resource "google_storage_bucket" "exports" {
+  name          = "${var.project_id}-capvero-exports-dev"
   location      = "EU"
-  bucket_name   = "${var.project_id}-capvero-exports-dev"
   storage_class = "STANDARD"
+  force_destroy = true
 
-  lifecycle_rules = [
-    {
-      action = {
-        type = "Delete"
-      }
-      condition = {
-        age = 30
-      }
+  uniform_bucket_level_access = true
+
+  lifecycle_rule {
+    action {
+      type = "Delete"
     }
-  ]
+    condition {
+      age = 30
+    }
+  }
+
+  depends_on = [google_project_service.required_apis]
 }
 
 # Outputs
-output "backend_url" {
-  description = "Backend service URL"
-  value       = module.backend.service_url
+output "database_connection_name" {
+  description = "Database connection name for Cloud SQL Proxy"
+  value       = google_sql_database_instance.capvero_db.connection_name
 }
 
-output "frontend_url" {
-  description = "Frontend service URL"
-  value       = module.frontend.service_url
+output "database_public_ip" {
+  description = "Public IP address of the database"
+  value       = google_sql_database_instance.capvero_db.public_ip_address
 }
 
-output "database_connection" {
-  description = "Database connection name"
-  value       = module.database.instance_connection_name
-  sensitive   = true
+output "artifact_registry_url" {
+  description = "Artifact Registry URL"
+  value       = "${var.region}-docker.pkg.dev/${var.project_id}/capvero"
+}
+
+output "exports_bucket_name" {
+  description = "Name of the exports storage bucket"
+  value       = google_storage_bucket.exports.name
 }
